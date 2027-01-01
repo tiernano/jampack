@@ -1,17 +1,17 @@
-
-FROM node:20-alpine
+FROM node:24-alpine
 
 # Set working directory
 WORKDIR /usr/src/app
 
-# Install dependencies (use package-lock.json if present)
-COPY package*.json ./
-RUN npm ci --only=production
+# Install pnpm, at the version set in package.json
+RUN corepack enable
 
-# Copy application source
+# Install dependencies
+COPY package.json pnpm-lock.yaml .npmrc ./
+RUN pnpm install --frozen-lockfile
+
+# Copy application source and compile it to dist/
 COPY . .
+RUN pnpm build
 
-# Start the app (expects a "start" script in package.json)
-RUN ["npm", "install"]
-RUN ["npm", "rebuild"]
-ENTRYPOINT ["npx", "."]
+ENTRYPOINT ["node", "/usr/src/app/dist/index.js"]
