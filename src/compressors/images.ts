@@ -1,11 +1,14 @@
-import sharp from 'sharp';
+import sharp, {
+  type ResizeOptions,
+  type WebpOptions as SharpWebpOptions,
+} from 'sharp';
 import { optimize as svgo } from 'svgo';
 import { getFromCache, addToCache, computeCacheHash } from '../cache.js';
 import { WebpOptions } from '../config-types.js';
-import { MimeType } from 'file-type';
 import { GlobalState } from '../state.js';
 
-export type ImageMimeType = MimeType | 'image/svg+xml';
+// file-type >= 20 types mime as a plain string
+export type ImageMimeType = string;
 
 export const AllImageFormat = ['webp', 'svg', 'jpg', 'png', 'avif'];
 export type ImageFormat = (typeof AllImageFormat)[number] | undefined;
@@ -16,17 +19,26 @@ export type Image = {
 };
 
 export type ImageOutputOptions = {
-  resize?: sharp.ResizeOptions;
+  resize?: ResizeOptions;
   toFormat?: 'webp' | 'avif' | 'png' | 'jpeg' | 'unchanged';
 };
 
-function createWebpOptions(opt: WebpOptions | undefined): sharp.WebpOptions {
+function createWebpOptions(
+  opt: WebpOptions | undefined
+): SharpWebpOptions {
   return {
     nearLossless: opt!.mode === 'lossless',
     quality: opt!.quality,
     effort: opt!.effort,
   };
 }
+
+// PNG -> WebP: near-lossless suits flat graphics (logos, icons, UI) but
+// photo-like PNGs (gradients, photos saved as PNG, typical blog heroes) come
+// out 2-12x bigger than lossy and barely shrink when resized. We encode both
+// and keep lossy only when it is at least 10% smaller, so graphics where the gain
+// would be marginal keep their crisp edges.
+const PNG_TO_WEBP_LOSSY_MAX_RATIO = 0.9;
 
 export async function compressImage(
   state: GlobalState,
@@ -52,6 +64,8 @@ export async function compressImage(
   }
 
   let outputFormat: ImageFormat;
+  // Second encoding to try; kept only if at least 10% smaller than the first one
+  let alternativeWebpOptions: SharpWebpOptions | undefined;
   const imageOptions = state.options.image;
   // Special case for svg
   if (meta.format === 'svg') {
@@ -90,8 +104,7 @@ export async function compressImage(
         sharpFile = sharpFile.png(imageOptions.png.options || {});
         outputFormat = 'png';
         break;
-      case 'jpeg':
-      case 'jpg':
+      case 'jpeg': // sharp reports JPEG as 'jpeg', never 'jpg'
         sharpFile = sharpFile.jpeg(imageOptions.jpeg.options || {});
         outputFormat = 'jpg';
         break;
@@ -101,8 +114,7 @@ export async function compressImage(
         );
         outputFormat = 'webp';
         break;
-      case 'heif':
-      case 'avif':
+      case 'heif': // sharp reports AVIF as 'heif'
         sharpFile = sharpFile.avif({ effort: 4, quality: 50 }); // TODO create config for avif
         outputFormat = 'avif';
         break;
@@ -119,13 +131,18 @@ export async function compressImage(
         outputFormat = 'png';
         break;
       case 'webp':
-        sharpFile = sharpFile.webp(
-          createWebpOptions(
-            meta.format === 'png'
-              ? imageOptions.webp.options_lossless
-              : imageOptions.webp.options_lossly
-          )
-        );
+        if (meta.format === 'png') {
+          sharpFile = sharpFile.webp(
+            createWebpOptions(imageOptions.webp.options_lossless)
+          );
+          alternativeWebpOptions = createWebpOptions(
+            imageOptions.webp.options_lossly
+          );
+        } else {
+          sharpFile = sharpFile.webp(
+            createWebpOptions(imageOptions.webp.options_lossly)
+          );
+        }
         outputFormat = 'webp';
         break;
       case 'avif':
@@ -155,10 +172,25 @@ export async function compressImage(
   // Output image processed
   //
 
+  let outputData: Buffer;
+  if (alternativeWebpOptions) {
+    // See PNG_TO_WEBP_LOSSY_MAX_RATIO
+    const [primary, alternative] = await Promise.all([
+      sharpFile.clone().toBuffer(),
+      sharpFile.clone().webp(alternativeWebpOptions).toBuffer(),
+    ]);
+    outputData =
+      alternative.length <= primary.length * PNG_TO_WEBP_LOSSY_MAX_RATIO
+        ? alternative
+        : primary;
+  } else {
+    outputData = await sharpFile.toBuffer();
+  }
+
   // Add to cache
   const outputImage: Image = {
     format: outputFormat,
-    data: await sharpFile.toBuffer(),
+    data: outputData,
   };
 
   await addToCache(state, 'img', cacheHash, {
